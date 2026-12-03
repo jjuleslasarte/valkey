@@ -651,7 +651,7 @@ expires at `Dur - Margin`, the grantor waits the full `Dur`, and
 
 **Proposed doc change:** state this asymmetry explicitly.
 
-**Proven in Lean** (`lean/Lease/`, for every duration, drift and message
+**Proven in Lean** ([`lean/Lease/`](https://github.com/jjuleslasarte/valkey/tree/507173edd28fb5cb290d25e38132be976250d6bb/design-docs/sync-replication-spec/lean/Lease) on `sync-repl-lean`, for every duration, drift and message
 delay, in both the additive and the rate-bounded clock model):
 - `asym_safe`: with the asymmetric rule, `Margin >= 2 * Drift` rules out
   any overlap.
@@ -663,7 +663,7 @@ delay, in both the additive and the rate-bounded clock model):
 
 ## F12. The "Lease durations" rule leaves out the round trip and needs 2 × drift
 
-**Status:** proven in Lean (`lean/Lease/Durations.lean`). Reviewed with the
+**Status:** proven in Lean ([`lean/Lease/Durations.lean`](https://github.com/jjuleslasarte/valkey/blob/507173edd28fb5cb290d25e38132be976250d6bb/design-docs/sync-replication-spec/lean/Lease/Durations.lean) on `sync-repl-lean`). Reviewed with the
 Lean write-up, which corrected an earlier claim: `demotion_in_time` gives a
 sufficient condition, not an exact one.
 
