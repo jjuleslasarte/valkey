@@ -260,6 +260,9 @@ void unblockClient(client *c, int queue_for_reprocessing) {
     case BLOCKED_INUSE:
         unlinkBlockInUseClient(c);
         break;
+    case BLOCKED_PUBSUB:
+        replyBlockingSubscriptionClientUnblocked(c);
+        break;
     default:
         serverPanic("Unknown btype in unblockClient().");
     }
@@ -377,6 +380,10 @@ void disconnectOrRedirectAllBlockedClients(void) {
             /* BLOCKED_INUSE clients will reprocess their command when unblocked
              * by the caller. Sending error replies here would be incorrect. */
             if (c->bstate->btype == BLOCKED_INUSE) continue;
+
+            /* A subscription queued behind pub/sub messages runs when the
+             * reply-blocking tasks are run or dropped on the role change. */
+            if (c->bstate->btype == BLOCKED_PUBSUB) continue;
 
             if (server.cluster_enabled) {
                 if (clusterRedirectBlockedClientIfNeeded(c))

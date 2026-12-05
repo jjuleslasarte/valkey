@@ -102,6 +102,91 @@ static void executePublishTask(const taskWaitingAck *task) {
     pubsubDeliverAndPropagateToCluster((robj *)task->argv[0], (robj *)task->argv[1], (int)(intptr_t)task->argv[2]);
 }
 
+/*================================= Subscription Task ======================== */
+
+/* A subscription command of a client queued behind pub/sub messages (see
+ * replyBlockingDeferSubscription()). The client is blocked, so its argv and
+ * cmd stay as they were; the task runs the command once the messages before
+ * it are delivered, then unblocks the client. Arguments: the client (NULL once
+ * it is unblocked or freed), and its node in queued_subscriptions. */
+static list *queued_subscriptions = NULL; /* Clients with a queued subscription, in queue order. */
+static bool applying_subscription = false;
+
+static taskWaitingAck *createSubscriptionTask(va_list ap) {
+    client *c = va_arg(ap, client *);
+    taskWaitingAck *task = zcalloc(sizeof(taskWaitingAck));
+    task->argv = zmalloc(2 * sizeof(void *));
+    if (queued_subscriptions == NULL) queued_subscriptions = listCreate();
+    listAddNodeTail(queued_subscriptions, c);
+    task->argv[0] = c;
+    task->argv[1] = listLast(queued_subscriptions);
+    c->reply_blocking_state.pubsub_task = task;
+    return task;
+}
+
+static void detachSubscriptionTask(taskWaitingAck *task) {
+    if (task->argv[0] == NULL) return;
+    client *c = task->argv[0];
+    listDelNode(queued_subscriptions, task->argv[1]);
+    c->reply_blocking_state.pubsub_task = NULL;
+    task->argv[0] = NULL;
+    task->argv[1] = NULL;
+}
+
+/* Run the queued command and unblock its client, unless the client is gone. */
+static void applySubscriptionTask(taskWaitingAck *task) {
+    client *c = task->argv[0];
+    if (c == NULL) return;
+    applying_subscription = true;
+    c->cmd->proc(c);
+    applying_subscription = false;
+    updateStatsOnUnblock(c, 0, 0, 0);
+    unblockClient(c, 1); /* detaches the task */
+}
+
+static void executeSubscriptionTask(const taskWaitingAck *task) {
+    applySubscriptionTask((taskWaitingAck *)task);
+}
+
+/* Also called for a task that never ran: the lists are emptied on demotion or
+ * when the feature turns off. A subscription is client state, not data, so it
+ * runs then instead of leaving the client blocked. */
+static void destroySubscriptionTask(void *ptr) {
+    taskWaitingAck *task = (taskWaitingAck *)ptr;
+    applySubscriptionTask(task);
+    zfree(task->argv);
+    zfree(task);
+}
+
+void replyBlockingSubscriptionClientUnblocked(client *c) {
+    taskWaitingAck *task = c->reply_blocking_state.pubsub_task;
+    if (task != NULL) detachSubscriptionTask(task);
+}
+
+bool replyBlockingDeferSubscription(client *c) {
+    if (!isPrimaryReplyBlockingEnabled() || applying_subscription ||
+        server.reply_blocking.in_post_commit_task_execution)
+        return false;
+    /* Inside MULTI/EXEC (or any nested call) the client cannot block, so the
+     * command runs at once, as before.
+     * shortcut: a subscription inside MULTI/EXEC still applies at once and can
+     * receive messages published before it; covering it needs EXEC itself to
+     * wait behind the queued messages. */
+    if (server.execution_nesting > 1 || c->flag.deny_blocking || c->flag.fake || c->flag.multi) return false;
+    const int ks = POST_COMMIT_KEYSPACE_NOTIFY_TASK;
+    if (listLength(server.reply_blocking.pending_tasks_waiting_ack[ks]) == 0 &&
+        listLength(server.reply_blocking.tasks_waiting_ack[ks]) == 0)
+        return false;
+    initClientBlockingState(c);
+    c->bstate->timeout = 0;
+    if (!replyBlockingRegisterPostCommitTask(POST_COMMIT_SUBSCRIPTION_TASK, c)) return false;
+    blockClient(c, BLOCKED_PUBSUB);
+    /* The task runs the command and unblocks the client: it must not be
+     * processed again on unblock (as for WAIT). */
+    c->flag.pending_command = 0;
+    return true;
+}
+
 /*================================= Key Invalidation Task ==================== */
 
 // Create the key invalidation task.
@@ -231,12 +316,21 @@ void initTaskTypes(void) {
         destroyPublishTask,
         executePublishTask,
         destroyClientDefaultCallback};
+    taskTypes[POST_COMMIT_SUBSCRIPTION_TASK] = (taskWaitingAckType){
+        createSubscriptionTask,
+        destroySubscriptionTask,
+        executeSubscriptionTask,
+        destroyClientDefaultCallback};
 }
 
-/* The list a task of this type is queued on. Publish tasks share the keyspace
- * notify list, so pub/sub messages keep their order. */
+/* The list a task of this type is queued on. Publish and subscription tasks
+ * share the keyspace notify list, so pub/sub messages keep their order, and a
+ * subscription change runs between the messages published before and after
+ * it. */
 static int taskListIndex(int type) {
-    return type == POST_COMMIT_PUBLISH_TASK ? POST_COMMIT_KEYSPACE_NOTIFY_TASK : type;
+    if (type == POST_COMMIT_PUBLISH_TASK || type == POST_COMMIT_SUBSCRIPTION_TASK)
+        return POST_COMMIT_KEYSPACE_NOTIFY_TASK;
+    return type;
 }
 
 /* A list may hold tasks of more than one type: free by the task's own type. */
