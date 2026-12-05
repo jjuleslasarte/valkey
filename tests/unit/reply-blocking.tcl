@@ -3207,6 +3207,190 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
 }
 
 start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
+    # Hold a write and queue a PUBLISH from client $p behind it. The PUBLISH
+    # reply (its receiver count) is not held: return it.
+    proc ps_queue_publish {w key p args} {
+        r DEBUG reply-blocking-pause aof
+        $w set $key v
+        wait_for_condition 50 20 {
+            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 1
+        } else {
+            fail "the write was not held"
+        }
+        $p {*}$args
+        return [$p read]
+    }
+
+    test "A client that subscribes after a queued PUBLISH does not get that message" {
+        set w [valkey_deferring_client]
+        set p [valkey_deferring_client]
+        set s [valkey_deferring_client]
+        assert_equal 0 [ps_queue_publish $w ps:k1 $p publish ps:ch1 early]
+        $s subscribe ps:ch1
+        after 100
+        r DEBUG reply-blocking-resume aof
+        assert_equal OK [$w read]
+        assert_equal {subscribe ps:ch1 1} [$s read]
+        assert_equal 1 [r publish ps:ch1 late]
+        assert_equal {message ps:ch1 late} [$s read]
+        foreach c [list $w $p $s] { $c close }
+    }
+
+    test "An UNSUBSCRIBE sent after a queued PUBLISH does not drop that message" {
+        set w [valkey_deferring_client]
+        set p [valkey_deferring_client]
+        set s [valkey_deferring_client]
+        $s subscribe ps:ch2
+        assert_equal {subscribe ps:ch2 1} [$s read]
+        assert_equal 1 [ps_queue_publish $w ps:k2 $p publish ps:ch2 kept]
+        $s unsubscribe ps:ch2
+        after 100
+        r DEBUG reply-blocking-resume aof
+        assert_equal OK [$w read]
+        assert_equal {message ps:ch2 kept} [$s read]
+        assert_equal {unsubscribe ps:ch2 0} [$s read]
+        foreach c [list $w $p $s] { $c close }
+    }
+
+    test "Pattern subscriptions are ordered with queued messages" {
+        set w [valkey_deferring_client]
+        set p [valkey_deferring_client]
+        set s [valkey_deferring_client]
+        set old [valkey_deferring_client]
+        $old psubscribe ps:p*
+        assert_equal {psubscribe ps:p* 1} [$old read]
+        assert_equal 1 [ps_queue_publish $w ps:k3 $p publish ps:p1 early]
+        $s psubscribe ps:p*
+        $old punsubscribe
+        after 100
+        r DEBUG reply-blocking-resume aof
+        assert_equal OK [$w read]
+        assert_equal {psubscribe ps:p* 1} [$s read]
+        assert_equal {pmessage ps:p* ps:p1 early} [$old read]
+        assert_equal {punsubscribe ps:p* 0} [$old read]
+        assert_equal 1 [r publish ps:p1 late]
+        assert_equal {pmessage ps:p* ps:p1 late} [$s read]
+        foreach c [list $w $p $s $old] { $c close }
+    }
+
+    test "Shard channel subscriptions are ordered with queued messages" {
+        set w [valkey_deferring_client]
+        set p [valkey_deferring_client]
+        set s [valkey_deferring_client]
+        set old [valkey_deferring_client]
+        $old ssubscribe ps:sh
+        assert_equal {ssubscribe ps:sh 1} [$old read]
+        assert_equal 1 [ps_queue_publish $w ps:k4 $p spublish ps:sh early]
+        $s ssubscribe ps:sh
+        $old sunsubscribe ps:sh
+        after 100
+        r DEBUG reply-blocking-resume aof
+        assert_equal OK [$w read]
+        assert_equal {ssubscribe ps:sh 1} [$s read]
+        assert_equal {smessage ps:sh early} [$old read]
+        assert_equal {sunsubscribe ps:sh 0} [$old read]
+        assert_equal 1 [r spublish ps:sh late]
+        assert_equal {smessage ps:sh late} [$s read]
+        foreach c [list $w $p $s $old] { $c close }
+    }
+
+    test "RESP3: a queued SUBSCRIBE reply comes after the messages published before it" {
+        set w [valkey_deferring_client]
+        set p [valkey_deferring_client]
+        set s [valkey_deferring_client]
+        $s hello 3
+        $s read
+        $s subscribe ps:r1
+        assert_equal {subscribe ps:r1 1} [$s read]
+        assert_equal 1 [ps_queue_publish $w ps:k5 $p publish ps:r1 m1]
+        $s subscribe ps:r2
+        after 100
+        r DEBUG reply-blocking-resume aof
+        assert_equal OK [$w read]
+        assert_equal {message ps:r1 m1} [$s read]
+        assert_equal {subscribe ps:r2 2} [$s read]
+        assert_equal 1 [r publish ps:r2 m2]
+        assert_equal {message ps:r2 m2} [$s read]
+        foreach c [list $w $p $s] { $c close }
+    }
+
+    test "A client killed while its SUBSCRIBE or UNSUBSCRIBE is queued is freed cleanly" {
+        set w [valkey_deferring_client]
+        set p [valkey_deferring_client]
+        set s1 [valkey_deferring_client]
+        set s2 [valkey_deferring_client]
+        set other [valkey_deferring_client]
+        $s1 client id
+        set id1 [$s1 read]
+        $s2 client id
+        set id2 [$s2 read]
+        $s2 subscribe ps:kill
+        assert_equal {subscribe ps:kill 1} [$s2 read]
+        $other subscribe ps:kill
+        assert_equal {subscribe ps:kill 1} [$other read]
+        assert_equal 2 [ps_queue_publish $w ps:k6 $p publish ps:kill m]
+        $s1 subscribe ps:kill
+        $s2 unsubscribe ps:kill
+        after 100
+        # A queued subscription cannot be unblocked like a timeout.
+        assert_equal 0 [r client unblock $id1]
+        r client kill id $id1
+        r client kill id $id2
+        r DEBUG reply-blocking-resume aof
+        assert_equal OK [$w read]
+        assert_equal {message ps:kill m} [$other read]
+        assert_equal 1 [lindex [r pubsub numsub ps:kill] 1]
+        foreach c [list $w $p $s1 $s2 $other] { catch {$c close} }
+    }
+
+    test "A message published in MULTI/EXEC is not delivered to a client that subscribes after it" {
+        set w [valkey_deferring_client]
+        set s [valkey_deferring_client]
+        r DEBUG reply-blocking-pause aof
+        $w multi
+        $w read
+        $w set ps:k7 v
+        $w read
+        $w publish ps:ch7 inmulti
+        $w read
+        $w exec
+        wait_for_condition 50 20 {
+            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 1
+        } else {
+            fail "EXEC was not held"
+        }
+        $s subscribe ps:ch7
+        after 100
+        r DEBUG reply-blocking-resume aof
+        assert_equal {OK 0} [$w read]
+        assert_equal {subscribe ps:ch7 1} [$s read]
+        assert_equal 1 [r publish ps:ch7 late]
+        assert_equal {message ps:ch7 late} [$s read]
+        foreach c [list $w $s] { $c close }
+    }
+
+    test "A message published by a script is not delivered to a client that subscribes after it" {
+        set w [valkey_deferring_client]
+        set s [valkey_deferring_client]
+        r DEBUG reply-blocking-pause aof
+        $w eval {server.call('set', KEYS[1], 'v'); return server.call('publish', 'ps:ch8', 'inscript')} 1 ps:k8
+        wait_for_condition 50 20 {
+            [getInfoProperty [r info debug] reply_blocking_clients_waiting_ack] == 1
+        } else {
+            fail "EVAL was not held"
+        }
+        $s subscribe ps:ch8
+        after 100
+        r DEBUG reply-blocking-resume aof
+        assert_equal 0 [$w read]
+        assert_equal {subscribe ps:ch8 1} [$s read]
+        assert_equal 1 [r publish ps:ch8 late]
+        assert_equal {message ps:ch8 late} [$s read]
+        foreach c [list $w $s] { $c close }
+    }
+}
+
+start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
     test "A stuck offloaded AOF write drops held clients and rejects writes after aof-offload-failover-timeout" {
         r set hang:clean v
         r config set aof-offload-flush-timeout 100

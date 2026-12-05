@@ -177,6 +177,10 @@ typedef struct clientReplyBlockingState {
     /* The list of async notification tasks that reference this struct client */
     struct list *pending_notify_tasks;
 
+    /* The queued subscription task of a client blocked in BLOCKED_PUBSUB, else
+     * NULL. */
+    void *pubsub_task;
+
     /* This client's node in clients_waiting_ack while it waits for a write to
      * be acknowledged before its response can be sent, else NULL. Kept so the
      * client leaves the list in O(1). */

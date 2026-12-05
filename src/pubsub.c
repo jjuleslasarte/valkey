@@ -612,12 +612,14 @@ void subscribeCommand(client *c) {
         addReplyError(c, "SUBSCRIBE isn't allowed for a DENY BLOCKING client");
         return;
     }
+    if (replyBlockingDeferSubscription(c)) return;
     for (j = 1; j < c->argc; j++) pubsubSubscribeChannel(c, c->argv[j], pubSubType);
     markClientAsPubSub(c);
 }
 
 /* UNSUBSCRIBE [channel ...] */
 void unsubscribeCommand(client *c) {
+    if (replyBlockingDeferSubscription(c)) return;
     if (!c->pubsub_data) initClientPubSubData(c);
 
     if (c->argc == 1) {
@@ -646,6 +648,7 @@ void psubscribeCommand(client *c) {
         addReplyError(c, "PSUBSCRIBE isn't allowed for a DENY BLOCKING client");
         return;
     }
+    if (replyBlockingDeferSubscription(c)) return;
 
     for (j = 1; j < c->argc; j++) pubsubSubscribePattern(c, c->argv[j]);
     markClientAsPubSub(c);
@@ -653,6 +656,7 @@ void psubscribeCommand(client *c) {
 
 /* PUNSUBSCRIBE [pattern [pattern ...]] */
 void punsubscribeCommand(client *c) {
+    if (replyBlockingDeferSubscription(c)) return;
     if (c->argc == 1) {
         pubsubUnsubscribeAllPatterns(c, 1);
     } else {
@@ -803,6 +807,7 @@ void ssubscribeCommand(client *c) {
         addReplyError(c, "SSUBSCRIBE isn't allowed for a DENY BLOCKING client");
         return;
     }
+    if (replyBlockingDeferSubscription(c)) return;
 
     for (int j = 1; j < c->argc; j++) {
         pubsubSubscribeChannel(c, c->argv[j], pubSubShardType);
@@ -812,6 +817,7 @@ void ssubscribeCommand(client *c) {
 
 /* SUNSUBSCRIBE [shardchannel [shardchannel ...]] */
 void sunsubscribeCommand(client *c) {
+    if (replyBlockingDeferSubscription(c)) return;
     if (!c->pubsub_data) initClientPubSubData(c);
 
     if (c->argc == 1) {

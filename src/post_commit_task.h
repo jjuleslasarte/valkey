@@ -20,6 +20,7 @@ typedef enum {
     POST_COMMIT_KEY_INVALIDATION_TASK,    /* Key invalidation task for client side caching */
     POST_COMMIT_FLUSH_INVALIDATION_TASK,  /* FLUSH invalidation task for client side caching */
     POST_COMMIT_PUBLISH_TASK,             /* PUBLISH/SPUBLISH message; queued in the keyspace notify list */
+    POST_COMMIT_SUBSCRIPTION_TASK,        /* A blocked (un)subscribe; queued in the keyspace notify list */
     POST_COMMIT_TASK_TYPE_MAX             /* Max task type */
 } postCommitTaskType;
 
@@ -65,6 +66,15 @@ bool replyBlockingSignalFlushedDb(int async);
  * queue it to be delivered once the writes before it are durable. */
 bool replyBlockingShouldDeferPublish(void);
 void replyBlockingDeferPublish(struct serverObject *channel, struct serverObject *message, int sharded);
+
+/* A subscription command (SUBSCRIBE, UNSUBSCRIBE and their pattern and shard
+ * forms, and RESET) while pub/sub messages are queued: block the client and
+ * queue the command behind them, so each message reaches the subscribers it
+ * had when it was published. Returns true if the command was queued and the
+ * caller must return without running it. */
+bool replyBlockingDeferSubscription(struct client *c);
+/* Called by unblockClient() for a client blocked in BLOCKED_PUBSUB. */
+void replyBlockingSubscriptionClientUnblocked(struct client *c);
 
 /* Initialize the task lists in the reply-blocking structure.
  * Called from replyBlockingInit(). */
