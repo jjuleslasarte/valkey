@@ -3974,6 +3974,7 @@ int serverPubsubShardSubscriptionCount(void);
 size_t pubsubMemOverhead(client *c);
 void unmarkClientAsPubSub(client *c);
 int pubsubTotalSubscriptions(void);
+int clientTotalPubSubSubscriptionCount(client *c);
 hashtable *getClientPubSubChannels(client *c);
 hashtable *getClientPubSubShardChannels(client *c);
 void initClientPubSubData(client *c);

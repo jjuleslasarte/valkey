@@ -3447,6 +3447,35 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         assert_equal {smessage ps:scnt second} [$join read]
         foreach c [list $w $p $join $leave] { $c close }
     }
+
+    test "RESET waits behind the messages published before it" {
+        set w [valkey_deferring_client]
+        set p [valkey_deferring_client]
+        set s [valkey_deferring_client]
+        $s subscribe ps:rst
+        assert_equal {subscribe ps:rst 1} [$s read]
+        $s psubscribe ps:rs*
+        assert_equal {psubscribe ps:rs* 2} [$s read]
+        $s ssubscribe ps:rstsh
+        assert_equal {ssubscribe ps:rstsh 1} [$s read]
+        assert_equal 2 [ps_queue_publish $w ps:k11 $p publish ps:rst before]
+        $s reset
+        after 100
+        # The queued RESET drops all three subscriptions before these.
+        $p publish ps:rst after
+        assert_equal 0 [$p read]
+        $p spublish ps:rstsh after
+        assert_equal 0 [$p read]
+        r DEBUG reply-blocking-resume aof
+        assert_equal OK [$w read]
+        assert_equal {message ps:rst before} [$s read]
+        assert_equal {pmessage ps:rs* ps:rst before} [$s read]
+        assert_equal RESET [$s read]
+        $s ping
+        assert_equal PONG [$s read]
+        assert_equal {ps:rst 0} [r pubsub numsub ps:rst]
+        foreach c [list $w $p $s] { $c close }
+    }
 }
 
 start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {

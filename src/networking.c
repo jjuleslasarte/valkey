@@ -5385,6 +5385,10 @@ void resetCommand(client *c) {
         return;
     }
 
+    /* RESET drops the client's subscriptions: like UNSUBSCRIBE, it waits
+     * behind the pub/sub messages published before it. */
+    if (c->pubsub_data && clientTotalPubSubSubscriptionCount(c) > 0 && replyBlockingDeferSubscription(c)) return;
+
     clearClientConnectionState(c);
     addReplyStatus(c, "RESET");
 }
