@@ -695,7 +695,7 @@ static int queuedSubscriptionDelta(client *c, robj *channel, int sharded) {
         bool member = d && hashtableFind(d->pubsubshard_channels, channel, NULL);
         if (proc == ssubscribeCommand && !member) {
             if (argvHasBefore(c, 1, c->argc, channel)) delta++;
-        } else if (proc == sunsubscribeCommand && member) {
+        } else if ((proc == sunsubscribeCommand || proc == resetCommand) && member) {
             if (c->argc == 1 || argvHasBefore(c, 1, c->argc, channel)) delta--;
         }
         return delta;
@@ -703,15 +703,16 @@ static int queuedSubscriptionDelta(client *c, robj *channel, int sharded) {
     bool member = d && hashtableFind(d->pubsub_channels, channel, NULL);
     if (proc == subscribeCommand && !member) {
         if (argvHasBefore(c, 1, c->argc, channel)) delta++;
-    } else if (proc == unsubscribeCommand && member) {
+    } else if ((proc == unsubscribeCommand || proc == resetCommand) && member) {
         if (c->argc == 1 || argvHasBefore(c, 1, c->argc, channel)) delta--;
-    } else if (proc == psubscribeCommand) {
+    }
+    if (proc == psubscribeCommand) {
         for (int j = 1; j < c->argc; j++) {
             robj *pat = c->argv[j];
             if (argvHasBefore(c, 1, j, pat) || (d && hashtableFind(d->pubsub_patterns, pat, NULL))) continue;
             if (patternMatches(pat, channel)) delta++;
         }
-    } else if (proc == punsubscribeCommand && d) {
+    } else if ((proc == punsubscribeCommand || proc == resetCommand) && d) {
         if (c->argc == 1) {
             hashtableIterator iter;
             hashtableInitIterator(&iter, d->pubsub_patterns, 0);
