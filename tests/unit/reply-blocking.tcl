@@ -3388,6 +3388,65 @@ start_server {tags {"repl durability external:skip"} overrides {appendonly yes a
         assert_equal {message ps:ch8 late} [$s read]
         foreach c [list $w $s] { $c close }
     }
+
+    test "The reply of a queued PUBLISH counts the receivers it is delivered to" {
+        set w [valkey_deferring_client]
+        set p [valkey_deferring_client]
+        set join [valkey_deferring_client]
+        set leave [valkey_deferring_client]
+        set pleave [valkey_deferring_client]
+        $leave subscribe ps:cnt
+        assert_equal {subscribe ps:cnt 1} [$leave read]
+        $pleave psubscribe ps:cn*
+        assert_equal {psubscribe ps:cn* 1} [$pleave read]
+        # Nobody else; the first message reaches leave and pleave.
+        assert_equal 2 [ps_queue_publish $w ps:k9 $p publish ps:cnt first]
+        # Queued before the second message: one subscribe (channel and a
+        # matching pattern, so 2 subscriptions) and two unsubscribes.
+        $join subscribe ps:cnt ps:cnt
+        $join psubscribe ps:c* ps:other*
+        $leave unsubscribe
+        $pleave punsubscribe ps:cn*
+        after 100
+        $p publish ps:cnt second
+        # join blocks on its SUBSCRIBE, so its PSUBSCRIBE is not queued yet:
+        # only the channel subscription counts.
+        assert_equal 1 [$p read]
+        r DEBUG reply-blocking-resume aof
+        assert_equal OK [$w read]
+        assert_equal {message ps:cnt first} [$leave read]
+        assert_equal {unsubscribe ps:cnt 0} [$leave read]
+        assert_equal {pmessage ps:cn* ps:cnt first} [$pleave read]
+        assert_equal {punsubscribe ps:cn* 0} [$pleave read]
+        assert_equal {subscribe ps:cnt 1} [$join read]
+        assert_equal {subscribe ps:cnt 1} [$join read]
+        assert_equal {message ps:cnt second} [$join read]
+        assert_equal {psubscribe ps:c* 2} [$join read]
+        assert_equal {psubscribe ps:other* 3} [$join read]
+        foreach c [list $w $p $join $leave $pleave] { $c close }
+    }
+
+    test "The reply of a queued SPUBLISH counts queued shard subscription changes" {
+        set w [valkey_deferring_client]
+        set p [valkey_deferring_client]
+        set join [valkey_deferring_client]
+        set leave [valkey_deferring_client]
+        $leave ssubscribe ps:scnt
+        assert_equal {ssubscribe ps:scnt 1} [$leave read]
+        assert_equal 1 [ps_queue_publish $w ps:k10 $p spublish ps:scnt first]
+        $join ssubscribe ps:scnt
+        $leave sunsubscribe
+        after 100
+        $p spublish ps:scnt second
+        assert_equal 1 [$p read]
+        r DEBUG reply-blocking-resume aof
+        assert_equal OK [$w read]
+        assert_equal {smessage ps:scnt first} [$leave read]
+        assert_equal {sunsubscribe ps:scnt 0} [$leave read]
+        assert_equal {ssubscribe ps:scnt 1} [$join read]
+        assert_equal {smessage ps:scnt second} [$join read]
+        foreach c [list $w $p $join $leave] { $c close }
+    }
 }
 
 start_server {tags {"repl durability external:skip"} overrides {appendonly yes appendfsync always bio-aof-offload-enabled yes}} {
