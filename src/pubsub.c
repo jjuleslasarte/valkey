@@ -669,6 +669,83 @@ void punsubscribeCommand(client *c) {
     }
 }
 
+/* True if argv[from..argc-1] of c has an argument equal to name before index
+ * upto (so repeated arguments count once). */
+static bool argvHasBefore(client *c, int from, int upto, robj *name) {
+    for (int j = from; j < upto; j++) {
+        if (equalStringObjects(c->argv[j], name)) return true;
+    }
+    return false;
+}
+
+static bool patternMatches(robj *pattern, robj *channel) {
+    sds pat = objectGetVal(pattern), ch = objectGetVal(channel);
+    return stringmatchlen(pat, sdslen(pat), ch, sdslen(ch), 0);
+}
+
+/* How a queued subscription command of client c changes the number of
+ * receivers of a message on channel: +1 per subscription it adds that matches,
+ * -1 per matching one it removes. The command has not run yet, so the client's
+ * own tables still hold its state before it. */
+static int queuedSubscriptionDelta(client *c, robj *channel, int sharded) {
+    ClientPubSubData *d = c->pubsub_data;
+    void (*proc)(client *) = c->cmd->proc;
+    int delta = 0;
+    if (sharded) {
+        bool member = d && hashtableFind(d->pubsubshard_channels, channel, NULL);
+        if (proc == ssubscribeCommand && !member) {
+            if (argvHasBefore(c, 1, c->argc, channel)) delta++;
+        } else if (proc == sunsubscribeCommand && member) {
+            if (c->argc == 1 || argvHasBefore(c, 1, c->argc, channel)) delta--;
+        }
+        return delta;
+    }
+    bool member = d && hashtableFind(d->pubsub_channels, channel, NULL);
+    if (proc == subscribeCommand && !member) {
+        if (argvHasBefore(c, 1, c->argc, channel)) delta++;
+    } else if (proc == unsubscribeCommand && member) {
+        if (c->argc == 1 || argvHasBefore(c, 1, c->argc, channel)) delta--;
+    } else if (proc == psubscribeCommand) {
+        for (int j = 1; j < c->argc; j++) {
+            robj *pat = c->argv[j];
+            if (argvHasBefore(c, 1, j, pat) || (d && hashtableFind(d->pubsub_patterns, pat, NULL))) continue;
+            if (patternMatches(pat, channel)) delta++;
+        }
+    } else if (proc == punsubscribeCommand && d) {
+        if (c->argc == 1) {
+            hashtableIterator iter;
+            hashtableInitIterator(&iter, d->pubsub_patterns, 0);
+            void *next;
+            while (hashtableNext(&iter, &next)) {
+                if (patternMatches(next, channel)) delta--;
+            }
+            hashtableCleanupIterator(&iter);
+        } else {
+            for (int j = 1; j < c->argc; j++) {
+                robj *pat = c->argv[j];
+                if (argvHasBefore(c, 1, j, pat) || !hashtableFind(d->pubsub_patterns, pat, NULL)) continue;
+                if (patternMatches(pat, channel)) delta--;
+            }
+        }
+    }
+    return delta;
+}
+
+/* Receivers that subscription commands queued before this message add or
+ * remove: they run before it is delivered.
+ * shortcut: walks every queued subscription per message; the queue only holds
+ * clients blocked while messages wait for durability, so it stays short. */
+static int pubsubQueuedSubscriptionsDelta(robj *channel, int sharded) {
+    list *queued = replyBlockingQueuedSubscriptionClients();
+    if (queued == NULL) return 0;
+    int delta = 0;
+    listIter li;
+    listNode *ln;
+    listRewind(queued, &li);
+    while ((ln = listNext(&li))) delta += queuedSubscriptionDelta(listNodeValue(ln), channel, sharded);
+    return delta;
+}
+
 /* This function wraps pubsubPublishMessage and also propagates the message to cluster.
  * Used by the commands PUBLISH/SPUBLISH and their respective module APIs.
  * Returns zero without publishing if the message exceeds the supported cluster
@@ -679,10 +756,12 @@ int pubsubPublishMessageAndPropagateToCluster(robj *channel, robj *message, int 
     /* Under reply blocking a message waits until the writes before it are
      * durable, as replies do. A subscriber must not see a message about a
      * write (or carrying a value) a crash could still lose. The reply counts
-     * the subscribers the message will be delivered to. */
+     * the subscribers the message will be delivered to: today's, changed by
+     * the subscription commands queued before it. */
     if (replyBlockingShouldDeferPublish()) {
         int receivers =
-            pubsubPublishMessageInternal(channel, message, sharded ? pubSubShardType : pubSubType, true);
+            pubsubPublishMessageInternal(channel, message, sharded ? pubSubShardType : pubSubType, true) +
+            pubsubQueuedSubscriptionsDelta(channel, sharded);
         replyBlockingDeferPublish(channel, message, sharded);
         return receivers;
     }

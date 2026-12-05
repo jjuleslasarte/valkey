@@ -158,6 +158,10 @@ static void destroySubscriptionTask(void *ptr) {
     zfree(task);
 }
 
+list *replyBlockingQueuedSubscriptionClients(void) {
+    return queued_subscriptions;
+}
+
 void replyBlockingSubscriptionClientUnblocked(client *c) {
     taskWaitingAck *task = c->reply_blocking_state.pubsub_task;
     if (task != NULL) detachSubscriptionTask(task);

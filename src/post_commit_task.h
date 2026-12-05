@@ -75,6 +75,8 @@ void replyBlockingDeferPublish(struct serverObject *channel, struct serverObject
 bool replyBlockingDeferSubscription(struct client *c);
 /* Called by unblockClient() for a client blocked in BLOCKED_PUBSUB. */
 void replyBlockingSubscriptionClientUnblocked(struct client *c);
+/* Clients with a queued subscription command, in queue order (or NULL). */
+struct list *replyBlockingQueuedSubscriptionClients(void);
 
 /* Initialize the task lists in the reply-blocking structure.
  * Called from replyBlockingInit(). */
